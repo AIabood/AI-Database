@@ -1,0 +1,149 @@
+import json
+
+from openai import OpenAI
+
+from app.config import settings
+from app.models.domain import (
+    DomainEntity,
+    DomainUnderstanding,
+    GenerationPlan,
+    GenerationStep,
+    Project,
+    SchemaModel,
+    VolumeConfig,
+)
+
+
+class AIAgent:
+    def __init__(self) -> None:
+        self.client = OpenAI(api_key=settings.openai_api_key) if settings.openai_api_key else None
+        self.model = settings.openai_model
+
+    def understand_domain(self, project: Project) -> DomainUnderstanding:
+        if not self.client or not project.db_schema:
+            return self._fallback_understanding(project)
+
+        table_names = [t.name for t in project.db_schema.tables]
+        prompt = f"""Analyze this database project and infer the domain.
+
+Project Name: {project.name}
+Description: {project.description}
+Project Type: {project.project_type.value}
+Tables: {', '.join(table_names)}
+
+Return JSON with:
+- domain: short domain label (e.g. "E-Commerce")
+- summary: one sentence summary in Arabic
+- entities: array of {{name, mapped_tables[], description}}
+- scenarios: array of realistic usage scenario strings
+
+Map table names to logical entities. Respond with valid JSON only."""
+
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+
+        data = json.loads(response.choices[0].message.content or "{}")
+        return DomainUnderstanding(
+            domain=data.get("domain", "Unknown"),
+            summary=data.get("summary", project.description),
+            entities=[DomainEntity(**e) for e in data.get("entities", [])],
+            scenarios=data.get("scenarios", []),
+        )
+
+    def build_plan(self, project: Project) -> GenerationPlan:
+        schema = project.db_schema
+        volume = project.volume or VolumeConfig()
+        if not schema:
+            return GenerationPlan()
+
+        steps: list[GenerationStep] = []
+        total = 0
+
+        for i, table_name in enumerate(schema.dependency_order):
+            row_count = volume.counts.get(table_name, self._default_row_count(table_name, volume))
+            table = next((t for t in schema.tables if t.name == table_name), None)
+            desc = self._step_description(table_name, table, project)
+            steps.append(
+                GenerationStep(
+                    order=i + 1,
+                    table=table_name,
+                    description=desc,
+                    estimated_rows=row_count,
+                )
+            )
+            total += row_count
+
+        return GenerationPlan(steps=steps, total_estimated_rows=total)
+
+    def _fallback_understanding(self, project: Project) -> DomainUnderstanding:
+        tables = [t.name for t in (project.db_schema.tables if project.db_schema else [])]
+        entities = [
+            DomainEntity(name=t.replace("_", " ").title(), mapped_tables=[t])
+            for t in tables[:10]
+        ]
+        return DomainUnderstanding(
+            domain=project.project_type.value.title(),
+            summary=project.description or f"Project: {project.name}",
+            entities=entities,
+            scenarios=["User registration and data creation"],
+        )
+
+    def _default_row_count(self, table_name: str, volume: VolumeConfig) -> int:
+        presets = {"small": 10, "medium": 100, "large": 1000}
+        base = presets.get(volume.preset.value, 100)
+        name = table_name.lower()
+        if any(k in name for k in ("user", "customer", "member")):
+            return base
+        if any(k in name for k in ("order", "transaction", "payment")):
+            return base * 4
+        if any(k in name for k in ("item", "detail", "line")):
+            return base * 8
+        if any(k in name for k in ("role", "type", "status", "category")):
+            return max(5, base // 10)
+        return base
+
+    def _step_description(self, table_name: str, table, project: Project) -> str:
+        if table and any(c.auto_increment and c.primary_key for c in table.columns):
+            return f"Generate records for {table_name}"
+        return f"Populate {table_name} with related data"
+
+
+def infer_column_semantics(column_name: str, data_type: str) -> str:
+    """Infer generator type from column name and SQL type."""
+    name = column_name.lower()
+    dtype = data_type.lower()
+
+    if "email" in name:
+        return "email"
+    if any(k in name for k in ("phone", "mobile", "tel")):
+        return "phone"
+    if any(k in name for k in ("password", "passwd", "pwd")):
+        return "password"
+    if any(k in name for k in ("first_name", "firstname", "fname")):
+        return "first_name"
+    if any(k in name for k in ("last_name", "lastname", "lname")):
+        return "last_name"
+    if "name" in name and "user" not in name:
+        return "name"
+    if any(k in name for k in ("address", "street", "city", "country")):
+        return "address"
+    if any(k in name for k in ("price", "amount", "total", "cost")):
+        return "decimal"
+    if any(k in name for k in ("date", "created", "updated", "birth")):
+        return "datetime"
+    if any(k in name for k in ("url", "image", "photo", "avatar")):
+        return "url"
+    if any(k in name for k in ("description", "bio", "content", "body")):
+        return "text"
+    if "enum" in dtype:
+        return "enum"
+    if any(k in dtype for k in ("int", "bigint", "smallint", "tinyint")):
+        return "integer"
+    if any(k in dtype for k in ("decimal", "float", "double")):
+        return "decimal"
+    if any(k in dtype for k in ("date", "time", "timestamp")):
+        return "datetime"
+    return "string"
