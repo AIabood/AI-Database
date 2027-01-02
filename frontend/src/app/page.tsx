@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   aiUnderstand,
   buildPlan,
@@ -9,6 +9,9 @@ import {
   exportData,
   startGeneration,
   uploadSchema,
+  getCurrentUser,
+  logoutAccount,
+  type AuthUser,
   type AnalysisReport,
   type DomainUnderstanding,
   type ExecutionReport,
@@ -32,6 +35,8 @@ const stageMeta: Record<Step, { title: string; description: string }> = {
 };
 
 export default function HomePage() {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [step, setStep] = useState<Step>("welcome");
   const [projectId, setProjectId] = useState("");
   const [loading, setLoading] = useState(false);
@@ -74,7 +79,50 @@ export default function HomePage() {
   const currentStage = stageMeta[step];
   const progressPercent = Math.round(((STEPS.indexOf(step) + 1) / (STEPS.length - 1)) * 100);
   const railSteps = STEPS.filter((s) => s !== "welcome");
-  const currentRailIndex = railSteps.indexOf(step);
+  const currentRailIndex = railSteps.findIndex((s) => s === step);
+
+  useEffect(() => {
+    getCurrentUser().then((user) => {
+      setAuthUser(user);
+      setAuthLoading(false);
+      if (!user) window.location.href = "/login";
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!authUser) return;
+    const params = new URLSearchParams(window.location.search);
+    const initialStep = params.get("step");
+    if (initialStep === "project") {
+      setStep("project");
+    }
+
+    const requestedProjectId = params.get("project_id");
+    if (requestedProjectId) {
+      const intent = params.get("intent");
+      const section = intent === "designer" ? "designer" : intent === "ai" ? "agent" : "overview";
+      window.location.replace(
+        `/projects/${encodeURIComponent(requestedProjectId)}/workspace?section=${section}`,
+      );
+    }
+  }, [authUser]);
+
+  async function handleLogout() {
+    await logoutAccount();
+    window.location.href = "/login";
+  }
+
+  if (authLoading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center">
+        <p className="text-sm text-[var(--muted)]">جارٍ التحقق من الجلسة...</p>
+      </main>
+    );
+  }
+
+  if (!authUser) {
+    return null;
+  }
 
   async function handleConnectDatabaseFirst() {
     setLoading(true);
@@ -99,7 +147,7 @@ export default function HomePage() {
       setAnalysis(result.analysis);
       setDbConnected(true);
       setDbConnectionMessage(`تم الاتصال بقاعدة البيانات: ${mysqlDb}`);
-      setStep("analyze");
+      window.location.href = `/projects/${encodeURIComponent(project.id)}/workspace?section=overview`;
     } catch (e) {
       setDbConnected(false);
       setError(e instanceof Error ? e.message : "Connection failed");
@@ -114,7 +162,10 @@ export default function HomePage() {
     try {
       const p = await createProject({ name, description, project_type: projectType });
       setProjectId(p.id);
-      setStep("import");
+      const initialSection = new URLSearchParams(window.location.search).get("next") === "import"
+        ? "sql"
+        : "overview";
+      window.location.href = `/projects/${encodeURIComponent(p.id)}/workspace?section=${initialSection}`;
     } catch (e) {
       setError(e instanceof Error ? e.message : "Error");
     } finally {
@@ -152,8 +203,7 @@ export default function HomePage() {
       }
       setAnalysis(result.analysis);
       setSchema(result.schema || null);
-      setSchema(result.schema || null);
-      setStep("analyze");
+      window.location.href = `/projects/${encodeURIComponent(projectId)}/workspace?section=overview`;
     } catch (e) {
       setError(e instanceof Error ? e.message : "Error");
     } finally {
@@ -269,6 +319,13 @@ export default function HomePage() {
             <h1 className="text-4xl font-bold gradient-text">SeedForge</h1>
           </div>
           <p className="text-[var(--muted)]">أنشئ بيانات واقعية لقاعدة البيانات الخاصة بك في دقائق</p>
+          <div className="mt-4 flex items-center gap-3 rounded-full border border-[var(--border)] px-3 py-2 text-sm">
+            <span className="text-[var(--muted)]">{authUser.email}</span>
+            <a href="/dashboard" className="text-[var(--brass)]">لوحة التحكم</a>
+            <button type="button" className="text-[var(--ember)]" onClick={handleLogout}>
+              تسجيل الخروج
+            </button>
+          </div>
         </header>
 
         {step !== "welcome" && (

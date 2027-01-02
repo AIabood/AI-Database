@@ -64,26 +64,33 @@ AI-database/
 │       └── export/         # SQL, CSV, JSON export
 └── frontend/
     └── src/
-        ├── app/            # Next.js pages (wizard steps)
-        └── components/     # UI components
+        ├── app/            # Next.js routes (dashboard, workspace, login, wizard)
+        └── components/     # Shared UI components
 ```
 
 ## User Journey
 
 ```
-Create Project → Import Schema → Analyze → AI Understanding
+Dashboard → Create or select project → Database Workspace
+  → Visual Designer / SQL Editor → Review AI findings → Save schema version
   → Configure Data → Review Plan → Generate → Validate → Export → Report
 ```
 
 ## MVP Features
 
-- MySQL schema import (SQL upload + connection)
+- Project-scoped Database Workspace with an overview, visual schema editor, SQL editor, AI analysis, and schema history
+- MySQL and PostgreSQL DDL parsing and validation in the workspace; SQL is parsed, never executed there
+- Explicit schema-version saves and draft-only version restore / AI proposal review
+- MySQL schema import (SQL upload + connection) for the existing data-generation workflow
 - Automatic FK dependency ordering
 - AI-powered domain inference
 - Arabic / English / Mixed data generation
 - Constraint-aware generation (PK, FK, UNIQUE, NOT NULL, ENUM)
 - Export: SQL script, CSV, direct INSERT
 - Validation report
+
+Project and schema data, including schema-version history, currently use the in-memory project store. They survive a browser refresh while the backend process remains running, but are lost when that process restarts.
+The current schema model does not represent composite foreign keys, unique constraints, or indexes; SQL containing those constraints is rejected rather than silently flattened.
 
 ## Documentation
 
