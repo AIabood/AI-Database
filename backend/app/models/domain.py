@@ -1,5 +1,6 @@
 from enum import Enum
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -87,6 +88,40 @@ class SchemaModel(BaseModel):
     tables: list[TableModel] = Field(default_factory=list)
     relationships: list[RelationshipModel] = Field(default_factory=list)
     dependency_order: list[str] = Field(default_factory=list)
+
+
+class SchemaVersion(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    version_number: int
+    description: str | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    schema_snapshot: SchemaModel = Field(alias="schema")
+
+
+class SchemaProposal(BaseModel):
+    operation: Literal["add_index"]
+    table: str
+    column: str
+
+
+class SchemaFinding(BaseModel):
+    id: str
+    title: str
+    category: str
+    severity: Literal["info", "low", "medium", "high"]
+    affected_table: str | None = None
+    affected_column: str | None = None
+    description: str
+    impact: str
+    recommendation: str
+    proposal: SchemaProposal | None = None
+
+
+class SchemaAgentReport(BaseModel):
+    mode: Literal["generative", "rule-based"]
+    findings: list[SchemaFinding] = Field(default_factory=list)
 
 
 class SchemaAnalysisReport(BaseModel):
@@ -185,12 +220,18 @@ class Project(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str
+    owner_id: str | None = None
     name: str
     description: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    dbms_type: str | None = None
     project_type: ProjectType = ProjectType.CUSTOM
     mode: OperatingMode = OperatingMode.DEVELOPMENT
     language: Language = Language.ENGLISH
     db_schema: SchemaModel | None = Field(default=None, serialization_alias="schema")
+    schema_versions: list[SchemaVersion] = Field(default_factory=list)
+    current_schema_version_id: str | None = None
     db_connection: MySQLConnectionInfo | None = None
     analysis: SchemaAnalysisReport | None = None
     domain: DomainUnderstanding | None = None

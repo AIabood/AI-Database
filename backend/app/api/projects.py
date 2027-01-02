@@ -2,7 +2,7 @@ import time
 import uuid
 
 import pymysql
-from fastapi import APIRouter, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
 
 from app.ai.agent import AIAgent
 from app.config import settings
@@ -13,22 +13,47 @@ from app.models.domain import (
     GenerationRun,
     GenerationRunStatus,
     MySQLConnectionInfo,
+    Project,
+    SchemaVersion,
     TableProgress,
     VolumeConfig,
 )
 from app.models.requests import (
     ClassifyRequest,
+    AnalyzeSchemaRequest,
+    CreateSchemaVersionRequest,
     CreateProjectRequest,
     ExportRequest,
     MySQLConnectionRequest,
+    ParseSchemaRequest,
     VolumeConfigRequest,
 )
 from app.schema.introspector import introspect_mysql
-from app.schema.parser import analyze_schema, parse_sql_schema
+from app.schema.parser import (
+    analyze_schema,
+    build_dependency_order,
+    detect_relationships,
+    parse_sql_schema,
+)
 from app.store import store
 from app.validation.validator import validate_generated_data
+from app.api.auth import get_current_user
+from app.auth.models import User
 
-router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+def require_project_owner(
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> None:
+    project_id = request.path_params.get("project_id")
+    if project_id and not store.is_owned_by(project_id, user.id):
+        raise HTTPException(status_code=404, detail="Project not found")
+
+router = APIRouter(
+    prefix="/api/projects",
+    tags=["projects"],
+    dependencies=[Depends(require_project_owner)],
+)
 
 
 @router.post("/classify")
@@ -39,27 +64,49 @@ def classify_api(body: ClassifyRequest):
 
 
 @router.post("")
-def create_project(body: CreateProjectRequest):
+def create_project(body: CreateProjectRequest, user: User = Depends(get_current_user)):
     project = store.create(
         name=body.name,
         description=body.description,
         project_type=body.project_type,
+        owner_id=user.id,
     )
     return {"id": project.id, "name": project.name, "description": project.description}
 
 
 @router.get("")
-def list_projects():
+def list_projects(user: User = Depends(get_current_user)):
     return [
-        {"id": p.id, "name": p.name, "description": p.description, "type": p.project_type}
-        for p in store.list_all()
+        {
+            "id": project.id,
+            "name": project.name,
+            "description": project.description,
+            "type": project.project_type.value,
+            "dbms_type": project.dbms_type,
+            "table_count": len(project.db_schema.tables) if project.db_schema else None,
+            "has_ai_analysis": project.domain is not None,
+            "created_at": project.created_at.isoformat(),
+            "updated_at": project.updated_at.isoformat(),
+        }
+        for project in store.list_all(user.id)
     ]
 
 
 @router.get("/{project_id}")
 def get_project(project_id: str):
     project = _get_project(project_id)
-    return project.model_dump(exclude={"generated_data"})
+    details = project.model_dump(
+        exclude={"generated_data", "db_connection", "schema_versions"}
+    )
+    details["current_schema_version"] = next(
+        (
+            version.version_number
+            for version in project.schema_versions
+            if version.id == project.current_schema_version_id
+        ),
+        None,
+    )
+    return details
 
 
 @router.post("/{project_id}/schema/upload")
@@ -69,10 +116,11 @@ async def upload_schema(project_id: str, file: UploadFile = File(...)):
     try:
         project.db_schema = parse_sql_schema(content)
         project.analysis = analyze_schema(project.db_schema)
+        project.dbms_type = "mysql"
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    store.update(project)
-    return {"schema": project.db_schema, "analysis": project.analysis}
+    version = _record_schema_version(project, "Imported SQL schema")
+    return {"schema": project.db_schema, "analysis": project.analysis, "version": version}
 
 
 @router.post("/{project_id}/schema/connect")
@@ -83,6 +131,7 @@ def connect_schema(project_id: str, body: MySQLConnectionRequest):
             body.host, body.port, body.database, body.username, body.password
         )
         project.analysis = analyze_schema(project.db_schema)
+        project.dbms_type = "mysql"
         project.db_connection = MySQLConnectionInfo(
             host=body.host,
             port=body.port,
@@ -92,8 +141,74 @@ def connect_schema(project_id: str, body: MySQLConnectionRequest):
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Connection failed: {exc}") from exc
-    store.update(project)
-    return {"schema": project.db_schema, "analysis": project.analysis}
+    version = _record_schema_version(project, "Imported database schema")
+    return {"schema": project.db_schema, "analysis": project.analysis, "version": version}
+
+
+@router.post("/{project_id}/schema/parse")
+def parse_schema(project_id: str, body: ParseSchemaRequest):
+    _get_project(project_id)
+    try:
+        schema = parse_sql_schema(body.sql, body.dialect)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"schema": schema, "analysis": analyze_schema(schema, body.dialect)}
+
+
+@router.get("/{project_id}/schema/versions")
+def list_schema_versions(project_id: str):
+    project = _get_project(project_id)
+    return {
+        "current_version_id": project.current_schema_version_id,
+        "versions": [
+            version.model_dump(exclude={"schema_snapshot"})
+            for version in reversed(project.schema_versions)
+        ],
+    }
+
+
+@router.get("/{project_id}/schema/versions/{version_id}")
+def get_schema_version(project_id: str, version_id: str):
+    project = _get_project(project_id)
+    version = next((item for item in project.schema_versions if item.id == version_id), None)
+    if version is None:
+        raise HTTPException(status_code=404, detail="Schema version not found")
+    return version
+
+
+@router.post("/{project_id}/schema/versions/{version_id}/restore")
+def restore_schema_version(project_id: str, version_id: str):
+    project = _get_project(project_id)
+    version = next((item for item in project.schema_versions if item.id == version_id), None)
+    if version is None:
+        raise HTTPException(status_code=404, detail="Schema version not found")
+    return {
+        "schema": version.schema_snapshot.model_copy(deep=True),
+        "source_version": version.version_number,
+        "requires_save": True,
+    }
+
+
+@router.post("/{project_id}/schema/versions")
+def create_schema_version(project_id: str, body: CreateSchemaVersionRequest):
+    project = _get_project(project_id)
+    candidate_schema = body.schema_snapshot.model_copy(deep=True)
+    candidate_schema.relationships = detect_relationships(candidate_schema)
+    candidate_schema.dependency_order = build_dependency_order(candidate_schema)
+    validation = analyze_schema(candidate_schema, body.dialect)
+    if validation.errors:
+        raise HTTPException(
+            status_code=400,
+            detail={"message": "Schema contains validation errors", "errors": validation.errors},
+        )
+    project.db_schema = candidate_schema
+    project.dbms_type = body.dialect
+    project.analysis = validation
+    version = _record_schema_version(project, body.description)
+    return {
+        "version": version,
+        "analysis": project.analysis,
+    }
 
 
 @router.post("/{project_id}/schema/analyze")
@@ -101,7 +216,7 @@ def analyze(project_id: str):
     project = _get_project(project_id)
     if not project.db_schema:
         raise HTTPException(status_code=400, detail="No schema imported")
-    project.analysis = analyze_schema(project.db_schema)
+    project.analysis = analyze_schema(project.db_schema, project.dbms_type or "mysql")
     store.update(project)
     return project.analysis
 
@@ -115,6 +230,16 @@ def ai_understand(project_id: str):
     project.domain = agent.understand_domain(project)
     store.update(project)
     return project.domain
+
+
+@router.post("/{project_id}/ai/analyze")
+def analyze_schema_with_agent(project_id: str, body: AnalyzeSchemaRequest):
+    project = _get_project(project_id)
+    analysis_project = project.model_copy(update={"db_schema": body.schema_snapshot})
+    try:
+        return AIAgent().analyze_schema(analysis_project)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=502, detail="The AI provider returned an invalid analysis") from exc
 
 
 @router.post("/{project_id}/plan")
@@ -288,6 +413,21 @@ def _get_project(project_id: str):
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     return project
+
+
+def _record_schema_version(project: Project, description: str | None) -> SchemaVersion:
+    if project.db_schema is None:
+        raise ValueError("Cannot save a schema version without a schema")
+    version = SchemaVersion(
+        id=str(uuid.uuid4()),
+        version_number=len(project.schema_versions) + 1,
+        description=description,
+        schema_snapshot=project.db_schema.model_copy(deep=True),
+    )
+    project.schema_versions.append(version)
+    project.current_schema_version_id = version.id
+    store.update(project)
+    return version
 
 
 def classify_api(body: ClassifyRequest):

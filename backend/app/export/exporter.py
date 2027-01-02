@@ -122,7 +122,35 @@ def _sanitize_value(value: Any, column_schema: ColumnModel | None, used_values: 
     if column_schema is None:
         return value
 
+    data_type = (column_schema.data_type or "").lower()
+
+    if "bool" in data_type:
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"true", "1", "yes", "on"}:
+                return True
+            if normalized in {"false", "0", "no", "off"}:
+                return False
+        return bool(value)
+
+    if "json" in data_type:
+        if isinstance(value, str):
+            try:
+                json.loads(value)
+                return value
+            except json.JSONDecodeError:
+                return json.dumps({"value": value})
+        if isinstance(value, (dict, list)):
+            return json.dumps(value)
+
     if isinstance(value, str):
+        if "int" in data_type:
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                value = 0
+            value = max(min(value, 2147483647), -2147483648)
+            return value
         if column_schema.max_length:
             value = value[: column_schema.max_length]
         elif "varchar" in (column_schema.data_type or "").lower() or "char" in (column_schema.data_type or "").lower():

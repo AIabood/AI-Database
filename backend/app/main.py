@@ -3,6 +3,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.classification import router as classification_router
 from app.api.projects import router as projects_router
+from app.api.auth import router as auth_router
+from app.auth.database import init_db
 from app.config import settings
 
 app = FastAPI(
@@ -21,6 +23,12 @@ app.add_middleware(
 
 app.include_router(projects_router)
 app.include_router(classification_router)
+app.include_router(auth_router)
+
+
+@app.on_event("startup")
+def startup() -> None:
+    init_db()
 
 
 @app.get("/health")
